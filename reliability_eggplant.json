@@ -1,0 +1,30 @@
+{
+  "title": "Model Reliability & Accuracy (Eggplant leaf)",
+  "model": "EfficientNet-B0",
+  "method": "Trained on public eggplant leaf datasets (Ahmad, SLIF-Brinjal, Brinjal Leaf & Fruit, Chaity), split by leaf with near-duplicate photos kept on the same side. Tested on photos from datasets the model never trained on.",
+  "usedByApp": "Eggplant leaf model v1",
+  "runs": [
+    {
+      "name": "Same-source check (held-out leaves)",
+      "trainedOn": "Ahmad, SLIF-Brinjal, Brinjal Leaf & Fruit, Chaity",
+      "testedOn": "1,301 held-out photos from the same sources",
+      "accuracy": 0.745,
+      "f1": 0.703,
+      "kappa": 0.716,
+      "wrong": "about 332 of 1301",
+      "usedByApp": false
+    },
+    {
+      "name": "Unseen camera (Hasan DSLR photos)",
+      "trainedOn": "Ahmad, SLIF-Brinjal, Brinjal Leaf & Fruit, Chaity",
+      "testedOn": "1,099 photos from a different team and camera (5 classes)",
+      "accuracy": 0.574,
+      "f1": 0.620,
+      "kappa": null,
+      "wrong": "about 468 of 1099",
+      "usedByApp": false
+    }
+  ],
+  "kappaMeaning": "Substantial agreement on photos like the training data; lower on photos from a different camera. Kappa shows how much better the model is than guessing: 0 is chance, 1 is perfect.",
+  "caveat": "The model in the app was retrained on all photos including the Hasan set, so it has no independent score. Mosaic virus and nutrient deficiency are weak, spider mite is not covered, and no real phone photos of diseased eggplant have been tested yet. Treat low-confidence results with care."
+}

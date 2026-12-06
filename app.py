@@ -1,7 +1,7 @@
 """
 AgriQuest Leaf Detector API (runs on Render).
 
-POST /predict   multipart form with an image file in the field "file"
+POST /predict   multipart form with an image file in the field "file" and (optional) a "crop" field: tomato (default) or eggplant
 GET  /health    used to wake the server up and by Render's health check
 GET  /reliability          k-fold + Cohen's kappa results (reliability.json)
 GET  /reference?label=...  example photos of a disease (reference/<classId>/1.jpg ...)
@@ -17,11 +17,12 @@ import io
 import json
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -34,11 +35,9 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024          # 10 MB
 LOW_CONFIDENCE = 0.50                        # below this the app should suggest a retake
 API_KEY = os.environ.get("API_KEY")          # optional: set it in Render to block strangers
 
-CLASSES = json.loads((HERE / "classes.json").read_text())
-
-# Friendly names the Android app shows. "Healthy Leaf", "Early Blight" and
-# "Bacterial Spot" match what ScanPresentation.kt already looks for.
-DISPLAY = {
+# ---- one entry per crop: its ONNX model, class list, friendly names and the "healthy" class ----
+# "Healthy Leaf", "Early Blight" and "Bacterial Spot" match what ScanPresentation.kt already looks for.
+TOMATO_DISPLAY = {
     "Tomato-Bacterial-spot": ("Bacterial Spot", "Xanthomonas spp."),
     "Tomato_Early_blight": ("Early Blight", "Alternaria solani"),
     "Tomato_Late_blight": ("Late Blight", "Phytophthora infestans"),
@@ -49,21 +48,49 @@ DISPLAY = {
     "Tomato___Tomato_Yellow_Leaf_Curl_Virus": ("Yellow Leaf Curl Virus", "TYLCV"),
     "Tomato___Tomato_mosaic_virus": ("Mosaic Virus", "ToMV"),
 }
-HEALTHY = "Tomato__Healthy"
+# Eggplant (Solanum melongena L.) leaf model. Pathogen names are the commonly cited agents of each disease;
+# left as None where the dataset's class groups several causes (check them against the thesis references).
+EGGPLANT_DISPLAY = {
+    "Alternaria_Early_Blight": ("Early Blight", "Alternaria solani"),
+    "Bacterial_Blight_LeafSpot": ("Bacterial Leaf Spot", None),
+    "Cercospora_Leaf_Spot": ("Cercospora Leaf Spot", "Cercospora spp."),
+    "Downy_Mildew": ("Downy Mildew", None),
+    "Healthy": ("Healthy Leaf", None),
+    "Insect_Pest": ("Insect Pest Damage", None),
+    "Little_Leaf": ("Little Leaf", "Phytoplasma"),
+    "Mosaic_Virus": ("Mosaic Virus", None),
+    "Nutrient_Deficiency": ("Nutrient Deficiency", None),
+    "Phomopsis_Blight": ("Phomopsis Blight", "Phomopsis vexans"),
+    "Powdery_Mildew": ("Powdery Mildew", None),
+    "Wilt": ("Wilt", None),
+}
+CROPS = {
+    "tomato": {"model": "model.onnx", "classes": "classes.json", "display": TOMATO_DISPLAY, "healthy": "Tomato__Healthy",
+               "reliability": "reliability.json"},
+    "eggplant": {"model": "eggplant_model.onnx", "classes": "eggplant_classes.json", "display": EGGPLANT_DISPLAY,
+                 "healthy": "Healthy", "reliability": "reliability_eggplant.json"},
+}
+for _c in CROPS.values():
+    _c["class_names"] = json.loads((HERE / _c["classes"]).read_text())
+DEFAULT_CROP = "tomato"
 
 # 0.1 CPU on the free plan: one thread avoids wasted context switching.
 opts = ort.SessionOptions()
 opts.intra_op_num_threads = 1
 opts.inter_op_num_threads = 1
-session = ort.InferenceSession(str(HERE / "model.onnx"), opts, providers=["CPUExecutionProvider"])
-INPUT_NAME = session.get_inputs()[0].name
 
-app = FastAPI(title="AgriQuest Leaf Detector", version="1.1")
+
+@lru_cache(maxsize=None)
+def get_session(crop: str):
+    """Each model is loaded the first time its crop is asked for, so an unused model costs no memory."""
+    return ort.InferenceSession(str(HERE / CROPS[crop]["model"]), opts, providers=["CPUExecutionProvider"])
+
+
+app = FastAPI(title="AgriQuest Leaf Detector", version="1.2")
 
 # ---- model reliability and example photos (read-only, no secrets) ----
 REFERENCE_DIR = HERE / "reference"
-RELIABILITY_FILE = HERE / "reliability.json"
-LABEL_TO_CLASS = {label: cid for cid, (label, _) in DISPLAY.items()}
+LABEL_TO_CLASS = {label: cid for cid, (label, _) in TOMATO_DISPLAY.items()}
 if REFERENCE_DIR.is_dir():
     app.mount("/reference-files", StaticFiles(directory=str(REFERENCE_DIR)), name="reference-files")
 
@@ -111,13 +138,20 @@ def softmax(z: np.ndarray) -> np.ndarray:
 @app.get("/")
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": "efficientnet_b0", "classes": len(CLASSES)}
+    return {"status": "ok", "model": "efficientnet_b0", "crops": {k: len(v["class_names"]) for k, v in CROPS.items()}}
 
 
 @app.post("/predict")
-async def predict(file: UploadFile = File(...), x_api_key: str | None = Header(default=None)):
+async def predict(file: UploadFile = File(...), crop: str | None = Form(default=None),
+                  crop_q: str | None = Query(default=None, alias="crop"), x_api_key: str | None = Header(default=None)):
     if API_KEY and x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+    crop = (crop or crop_q or DEFAULT_CROP).strip().lower()
+    if crop not in CROPS:
+        raise HTTPException(status_code=400, detail=f"Unknown crop '{crop}'. Use one of: {', '.join(CROPS)}")
+    cfg = CROPS[crop]; CLASSES, DISPLAY, session = cfg["class_names"], cfg["display"], get_session(crop)
+    INPUT_NAME = session.get_inputs()[0].name
 
     raw = await file.read()
     if not raw:
@@ -141,12 +175,13 @@ async def predict(file: UploadFile = File(...), x_api_key: str | None = Header(d
     conf = float(prob[order[0]])
     heatmap = heatmap_png(cams[int(order[0])], size)
     return {
+        "crop": crop,
         "label": label,                       # e.g. "Early Blight"
         "classId": best,                      # raw name from data.yaml
         "pathogen": pathogen,
         "confidence": round(conf, 4),         # 0..1
         "confidenceText": f"{round(conf * 100)}%",
-        "isHealthy": best == HEALTHY,
+        "isHealthy": best == cfg["healthy"],
         "lowConfidence": conf < LOW_CONFIDENCE,
         "topResults": [
             {"label": DISPLAY.get(CLASSES[int(i)], (CLASSES[int(i)],))[0],
@@ -159,11 +194,14 @@ async def predict(file: UploadFile = File(...), x_api_key: str | None = Header(d
 
 
 @app.get("/reliability")
-def reliability():
-    """The 5-fold cross-validation and Cohen's kappa results shown in the app."""
-    if not RELIABILITY_FILE.exists():
-        raise HTTPException(status_code=404, detail="No reliability results on this server")
-    return json.loads(RELIABILITY_FILE.read_text())
+def reliability(crop: str = DEFAULT_CROP):
+    """The validation and Cohen's kappa results shown in the app, per crop (?crop=eggplant)."""
+    if crop not in CROPS:
+        raise HTTPException(status_code=400, detail=f"Unknown crop '{crop}'")
+    f = HERE / CROPS[crop]["reliability"]
+    if not f.exists():
+        raise HTTPException(status_code=404, detail="No reliability results for that crop")
+    return json.loads(f.read_text())
 
 
 @app.get("/reference")
